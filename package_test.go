@@ -1,4 +1,4 @@
-package webpush
+package webpush_test
 
 import (
 	"context"
@@ -15,14 +15,15 @@ import (
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/notification"
 
+	webpush "github.com/runforyou-ai/laravel-go-webpush"
 	"github.com/runforyou-ai/laravel-go-webpush/vapid"
 )
 
 type testRecipient struct {
-	sub Subscription
+	sub webpush.Subscription
 }
 
-func (r testRecipient) WebPushSubscription() Subscription {
+func (r testRecipient) WebPushSubscription() webpush.Subscription {
 	return r.sub
 }
 
@@ -34,12 +35,12 @@ type testAlert struct {
 func (a testAlert) Messages(_ testRecipient) (notification.Messages, error) {
 	return notification.Messages{
 		Channels: []any{
-			Message{Title: a.title, Body: a.body, Tag: "alert-1"},
+			webpush.Message{Title: a.title, Body: a.body, Tag: "alert-1"},
 		},
 	}, nil
 }
 
-func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*Config)) *laraveltest.Client {
+func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*webpush.Config)) *laraveltest.Client {
 	t.Helper()
 	env := map[string]string{
 		"APP_ENV":              "testing",
@@ -57,7 +58,7 @@ func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*Confi
 		env[k] = v
 	}
 	return laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{New(pkgOpts...)},
+		Packages: []laravel.Package{webpush.New(pkgOpts...)},
 	}, laraveltest.Env(env))
 }
 
@@ -78,17 +79,23 @@ func TestPackageNotificationChannelAndDynamicSender(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	var seenEnvSub string
 	app := newTestApp(t, map[string]string{
-		DefaultPublicKeyEnv:  pub,
-		DefaultPrivateKeyEnv: priv,
-		DefaultSubjectEnv:    "mailto:notify@example.com",
-	}, func(cfg *Config) {
+		webpush.DefaultPublicKeyEnv:  pub,
+		webpush.DefaultPrivateKeyEnv: priv,
+		webpush.DefaultSubjectEnv:    "mailto:notify@example.com",
+	}, func(cfg *webpush.Config) {
+		seenEnvSub = cfg.Subject
+		cfg.Subject = "https://override.example.com"
 		cfg.HTTPClient = srv.Client()
 	})
+	if seenEnvSub != "mailto:notify@example.com" {
+		t.Fatalf("configure 回调期望先读取到环境变量 subject，实际 %q", seenEnvSub)
+	}
 
-	pkg := From(app.Context())
-	if pkg == nil || !pkg.Enabled() || pkg.PublicKey() != pub {
-		t.Fatalf("webpush.Package 未正确初始化: %v", pkg)
+	pkg := webpush.From(app.Context())
+	if !pkg.Enabled() || pkg.PublicKey() != pub || pkg.Config().Subject != "https://override.example.com" {
+		t.Fatalf("webpush.Package 未正确初始化: %+v", pkg.Config())
 	}
 
 	uaPriv, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -98,7 +105,7 @@ func TestPackageNotificationChannelAndDynamicSender(t *testing.T) {
 	authSecret := make([]byte, 16)
 	_, _ = io.ReadFull(rand.Reader, authSecret)
 	recipient := testRecipient{
-		sub: Subscription{
+		sub: webpush.Subscription{
 			Endpoint: srv.URL + "/push",
 			Keys: vapid.Keys{
 				P256DH: base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
@@ -114,11 +121,11 @@ func TestPackageNotificationChannelAndDynamicSender(t *testing.T) {
 		t.Fatalf("expected 1 push delivered via notification.Channel, got %d", delivered.Load())
 	}
 
-	// 验证动态模式（无静态环境变量）下可延迟注入 Sender
-	dynApp := newTestApp(t, nil, func(cfg *Config) {
+	// 验证动态模式（无静态环境变量）下可延迟注入 Sender。
+	dynApp := newTestApp(t, nil, func(cfg *webpush.Config) {
 		cfg.HTTPClient = srv.Client()
 	})
-	dynPkg := From(dynApp.Context())
+	dynPkg := webpush.From(dynApp.Context())
 	if dynPkg.Enabled() {
 		t.Fatal("未配置静态密钥时 Enabled 应为 false")
 	}
@@ -130,7 +137,7 @@ func TestPackageNotificationChannelAndDynamicSender(t *testing.T) {
 	if !dynPkg.Enabled() || dynPkg.PublicKey() != pub {
 		t.Fatal("SetSender 后 Enabled 应为 true")
 	}
-	if err := dynPkg.Sender().Send(context.Background(), recipient.sub, Message{Title: "动态", Body: "ok"}); err != nil {
+	if err := dynPkg.Sender().Send(context.Background(), recipient.sub, webpush.Message{Title: "动态", Body: "ok"}); err != nil {
 		t.Fatalf("dynamic sender Send failed: %v", err)
 	}
 }

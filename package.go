@@ -115,24 +115,42 @@ func New(configure ...func(cfg *Config)) *Package {
 }
 
 // Register 幂等解析配置、构造可选静态 Sender 并将服务与通知渠道注册到 Laravel Go 应用容器中。
+// 配置按默认配置 -> app.Env() 环境变量 -> configure 回调的顺序生效。
 func (p *Package) Register(app *laravel.Registrar) error {
 	cfg := DefaultConfig()
+	if app.Env() != nil {
+		if strings.TrimSpace(cfg.PublicKeyEnv) != "" {
+			cfg.PublicKey = strings.TrimSpace(app.Env().String(cfg.PublicKeyEnv, ""))
+		}
+		if strings.TrimSpace(cfg.PrivateKeyEnv) != "" {
+			cfg.PrivateKey = strings.TrimSpace(app.Env().String(cfg.PrivateKeyEnv, ""))
+		}
+		if strings.TrimSpace(cfg.SubjectEnv) != "" {
+			cfg.Subject = strings.TrimSpace(app.Env().String(cfg.SubjectEnv, ""))
+		}
+	}
+	envPub, envPriv, envSub := cfg.PublicKey, cfg.PrivateKey, cfg.Subject
+	defaultPubEnv, defaultPrivEnv, defaultSubEnv := cfg.PublicKeyEnv, cfg.PrivateKeyEnv, cfg.SubjectEnv
+
 	for _, change := range p.configure {
 		if change != nil {
 			change(&cfg)
 		}
 	}
 	if app.Env() != nil {
-		if strings.TrimSpace(cfg.PublicKey) == "" && strings.TrimSpace(cfg.PublicKeyEnv) != "" {
-			cfg.PublicKey = strings.TrimSpace(app.Env().String(cfg.PublicKeyEnv, ""))
+		if cfg.PublicKeyEnv != defaultPubEnv && cfg.PublicKey == envPub {
+			cfg.PublicKey = readEnvString(app, cfg.PublicKeyEnv)
 		}
-		if strings.TrimSpace(cfg.PrivateKey) == "" && strings.TrimSpace(cfg.PrivateKeyEnv) != "" {
-			cfg.PrivateKey = strings.TrimSpace(app.Env().String(cfg.PrivateKeyEnv, ""))
+		if cfg.PrivateKeyEnv != defaultPrivEnv && cfg.PrivateKey == envPriv {
+			cfg.PrivateKey = readEnvString(app, cfg.PrivateKeyEnv)
 		}
-		if strings.TrimSpace(cfg.Subject) == "" && strings.TrimSpace(cfg.SubjectEnv) != "" {
-			cfg.Subject = strings.TrimSpace(app.Env().String(cfg.SubjectEnv, ""))
+		if cfg.SubjectEnv != defaultSubEnv && cfg.Subject == envSub {
+			cfg.Subject = readEnvString(app, cfg.SubjectEnv)
 		}
 	}
+	cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
+	cfg.PrivateKey = strings.TrimSpace(cfg.PrivateKey)
+	cfg.Subject = strings.TrimSpace(cfg.Subject)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -143,7 +161,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 
 	var sender *vapid.Sender
-	if strings.TrimSpace(cfg.PublicKey) != "" && strings.TrimSpace(cfg.PrivateKey) != "" {
+	if cfg.PublicKey != "" && cfg.PrivateKey != "" {
 		var err error
 		sender, err = vapid.NewSender(vapid.Config{
 			PublicKey:  cfg.PublicKey,
@@ -166,6 +184,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	return nil
 }
 
+func readEnvString(app *laravel.Registrar, name string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return strings.TrimSpace(app.Env().String(trimmed, ""))
+	}
+	return ""
+}
+
 // From 从 Laravel Go 应用或请求上下文中取出已注册的 *Package 实例。
 func From(ctx context.Context) *Package {
 	return laravel.ServicesOf[*Package](ctx)
@@ -175,21 +200,14 @@ func From(ctx context.Context) *Package {
 func (p *Package) Config() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.cfg.PublicKeyEnv == "" && p.cfg.PrivateKeyEnv == "" && p.cfg.SubjectEnv == "" {
-		return DefaultConfig()
-	}
 	return p.cfg
 }
 
 // HTTPClient 返回当前扩展包托管的出站 HTTP 客户端。
 func (p *Package) HTTPClient() *http.Client {
 	p.mu.RLock()
-	c := p.httpClient
-	p.mu.RUnlock()
-	if c != nil {
-		return c
-	}
-	return vapid.NewDefaultHTTPClient()
+	defer p.mu.RUnlock()
+	return p.httpClient
 }
 
 // NewSender 使用扩展包托管的防 SSRF HTTPClient 与给定 VAPID 配置构造 *vapid.Sender。
